@@ -134,7 +134,35 @@ class ElviaEnergySensor(ElviaSensor):
             "daily_tariff": self.coordinator.tariff_prices
         }
 
-class ElviaMaxHourAverageSensor(ElviaSensor):
+class ElviaMaxHourBaseSensor(ElviaSensor):
+    """Base for the max-hour sensors.
+
+    In the first days of a month Elvia has not calculated any max hours yet,
+    and its response has no entry for the current month. The sensor is then
+    unavailable instead of failing, and recovers at the next hourly update.
+    """
+
+    month: str
+    _uom: str | None = None
+
+    def month_data(self) -> dict | None:
+        """Return this sensor's month from the coordinator, or None if missing."""
+        return (self.coordinator.mapped_maxhours or {}).get(self.month)
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.month_data() is not None
+
+    def remember_uom(self, uom: str | None) -> None:
+        if uom:
+            self._uom = uom
+
+    @property
+    def native_unit_of_measurement(self) -> str | None:
+        return self._uom
+
+
+class ElviaMaxHourAverageSensor(ElviaMaxHourBaseSensor):
     """Define a ElviaMaxHourSensor entity."""
 
     def __init__(
@@ -154,14 +182,15 @@ class ElviaMaxHourAverageSensor(ElviaSensor):
         )
         super().__init__(coordinator, description, "elvia")
 
-    @property
-    def native_unit_of_measurement(self) -> str | None:
-        return self.coordinator.mapped_maxhours[self.month]['uom']
-
     def update_from_data(self) -> None:
-        self.sensor_data = self.coordinator.mapped_maxhours[self.month]['average']
+        month = self.month_data()
+        if month is None:
+            self.sensor_data = None
+            return
+        self.remember_uom(month['uom'])
+        self.sensor_data = month['average']
 
-class ElviaMaxHourSensor(ElviaSensor):
+class ElviaMaxHourSensor(ElviaMaxHourBaseSensor):
     """Define a ElviaMaxHourSensor entity."""
 
     def __init__(
@@ -184,15 +213,19 @@ class ElviaMaxHourSensor(ElviaSensor):
         super().__init__(coordinator, description, "elvia")
 
     def update_from_data(self) -> None:
-        self.sensor_data = self.coordinator.mapped_maxhours[self.month][self.sensor_index]['value']
-
-    @property
-    def native_unit_of_measurement(self) -> str | None:
-        return self.coordinator.mapped_maxhours[self.month][self.sensor_index]['uom']
+        month = self.month_data()
+        if month is None:
+            self.sensor_data = None
+            return
+        self.remember_uom(month[self.sensor_index]['uom'])
+        self.sensor_data = month[self.sensor_index]['value']
 
     @property
     def extra_state_attributes(self):
+        month = self.month_data()
+        if month is None:
+            return None
         return {
-            "startTime": self.coordinator.mapped_maxhours[self.month][self.sensor_index]['startTime'],
-            "endTime": self.coordinator.mapped_maxhours[self.month][self.sensor_index]['endTime']
+            "startTime": month[self.sensor_index]['startTime'],
+            "endTime": month[self.sensor_index]['endTime']
         }
