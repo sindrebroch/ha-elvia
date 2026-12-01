@@ -77,8 +77,9 @@ class ElviaDataUpdateCoordinator(DataUpdateCoordinator):
             self.meteringpoint = await self.api.meteringpoint()
             self.maxhours = await self.api.maxhours()
 
-            await self.map_meteringpoint_values(self.meteringpoint)
+            # Max hours first: the fixed price level can fall back on them.
             await self.map_maxhour_values(self.maxhours)
+            await self.map_meteringpoint_values(self.meteringpoint)
 
             return {
                 'meteringpoint': self.meteringpoint,
@@ -104,6 +105,33 @@ class ElviaDataUpdateCoordinator(DataUpdateCoordinator):
                 "endTime": STATE_UNKNOWN,
                 "uom": "",
             }
+
+    def current_month_average(self) -> float | None:
+        """This month's average of the max hours, or None before Elvia has any."""
+        month = (self.mapped_maxhours or {}).get("current_month")
+        if month is None or month.get("average") is None:
+            return None
+        return float(month["average"])
+
+    @staticmethod
+    def find_price_level(price_levels, level_id, average):
+        """Return the fixed price level that applies.
+
+        Elvia names the level in currentFixedPriceLevel.levelId, but it may
+        send None. The level is then the one whose [valueMin, valueMax)
+        range holds this month's max-hour average, which is how Elvia
+        bills it. Returns None when neither is known.
+        """
+        if level_id is not None:
+            return next((level for level in price_levels if level.id == level_id), None)
+        if average is None:
+            return None
+        for level in price_levels:
+            low = float(level.valueMin or 0)
+            high = None if level.valueMax is None else float(level.valueMax)
+            if average >= low and (high is None or average < high):
+                return level
+        return None
 
     async def map_maxhour_values(self, data) -> None:
 
@@ -171,25 +199,25 @@ class ElviaDataUpdateCoordinator(DataUpdateCoordinator):
 
             if start_time[0:10] == today_string:
                 if (pretty_now >= start_time) and (pretty_now < end_time):
-                    variable_price_per_hour = value
-                    for_loop_break = False
+                    # The energy price does not depend on the fixed price level.
+                    self.energy_price = value
 
+                    level = None
                     for fixed_price_element in tariff_price.priceInfo.fixedPrices:
                         if hour.fixedPrice.id == fixed_price_element.id:
-                            for price_levels_element in fixed_price_element.priceLevels:
+                            level = self.find_price_level(
+                                list(fixed_price_element.priceLevels),
+                                fixed_price_level_id,
+                                self.current_month_average(),
+                            )
+                            break
 
-                                if price_levels_element.id == fixed_price_level_id:
-                                    hour_prices = next(price_levels_element.hourPrices)
-                                    fixed_price_per_hour = hour_prices.total
-                                    fixed_price_level_info = (
-                                        price_levels_element.levelInfo
-                                    )
-                                    fixed_price = price_levels_element.monthlyTotal
-                                    for_loop_break = True
-                                    break
-                            if for_loop_break is True:
-                                self.energy_price = variable_price_per_hour
-                                self.fixed_price_hourly = fixed_price_per_hour
-                                self.fixed_price_level_info = fixed_price_level_info
-                                self.fixed_price_level = fixed_price
-                                break
+                    if level is None:
+                        # Unknown rather than last month's level.
+                        self.fixed_price_hourly = None
+                        self.fixed_price_level_info = None
+                        self.fixed_price_level = None
+                    else:
+                        self.fixed_price_hourly = next(level.hourPrices).total
+                        self.fixed_price_level_info = level.levelInfo
+                        self.fixed_price_level = level.monthlyTotal
